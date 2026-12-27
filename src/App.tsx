@@ -5,7 +5,6 @@ import {
   Camera,
   Crop,
   ExternalLink,
-  HelpCircle,
   Maximize2,
   Minimize2,
   MonitorUp,
@@ -48,15 +47,9 @@ import type {
   SituationAnalysis,
 } from './types/situation';
 
-const SAMPLE_WIDTH = 48;
-const SAMPLE_HEIGHT = 27;
-const SAMPLE_POLL_MS = 650;
-
-const SENSITIVITY_THRESHOLDS = {
-  low: { action: 6.5, settle: 5.5 },
-  balanced: { action: 3.2, settle: 4.5 },
-  high: { action: 1.8, settle: 4.0 },
-} as const;
+const LIVE_TICK_YIELD_MS = 180;
+const ERROR_RETRY_MS = 2500;
+const VIDEO_READY_POLL_MS = 200;
 
 const CORNER_OPTIONS: Array<{ id: OverlayCorner; label: string; title: string }> = [
   { id: 'top-left', label: 'TL', title: 'Top Left' },
@@ -125,7 +118,6 @@ export default function App() {
   const [corner, setCorner] = useState<OverlayCorner>('top-right');
   const [overlayVisible, setOverlayVisible] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [motionDetected, setMotionDetected] = useState(false);
 
   // Async state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -135,14 +127,21 @@ export default function App() {
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const captureVideoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const lastSignatureRef = useRef<Uint8Array | null>(null);
-  const prevSampleRef = useRef<Uint8Array | null>(null);
-  const pendingActionSinceRef = useRef<number | null>(null);
-  const lastEvalFinishedAtRef = useRef<number>(0);
   const inFlightRef = useRef(false);
   const pipWindowRef = useRef<Window | null>(null);
+  const isSharingRef = useRef(false);
+  const isPausedRef = useRef(false);
+  const currentRatingRef = useRef(currentRating);
+  const eventsRef = useRef<AnalysisEvent[]>(events);
+  const activeProfileIdRef = useRef(activeProfileId);
+  const contextNoteRef = useRef(contextNote);
+  const cropRegionRef = useRef<CropRegion | null>(cropRegion);
+  const sourceLabelRef = useRef(sourceLabel);
+  const settingsRef = useRef(settings);
+  const staticImageUrlRef = useRef<string | null>(staticImageUrl);
 
   const allProfiles = useMemo(
     () => [...BUILT_IN_PROFILES, ...customProfiles],
@@ -158,6 +157,25 @@ export default function App() {
     [currentRating, settings.tierThresholds],
   );
   const hasSource = isSharing || staticImageUrl !== null;
+
+  const allProfilesRef = useRef(allProfiles);
+  const customProfilesRef = useRef(customProfiles);
+  const activeProfileRef = useRef(activeProfile);
+
+  // Keep refs strictly synchronized so live async loops never read stale closures
+  isSharingRef.current = isSharing;
+  isPausedRef.current = isPaused;
+  currentRatingRef.current = currentRating;
+  eventsRef.current = events;
+  activeProfileIdRef.current = activeProfileId;
+  activeProfileRef.current = activeProfile;
+  allProfilesRef.current = allProfiles;
+  customProfilesRef.current = customProfiles;
+  contextNoteRef.current = contextNote;
+  cropRegionRef.current = cropRegion;
+  sourceLabelRef.current = sourceLabel;
+  settingsRef.current = settings;
+  staticImageUrlRef.current = staticImageUrl;
 
   const visibleFeed = useMemo(() => {
     const rev = [...events].reverse();
@@ -204,6 +222,11 @@ export default function App() {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
+      if (captureVideoRef.current) {
+        captureVideoRef.current.pause();
+        captureVideoRef.current.srcObject = null;
+        captureVideoRef.current = null;
+      }
       if (pipWindowRef.current && !pipWindowRef.current.closed) {
         pipWindowRef.current.close();
       }
@@ -215,16 +238,18 @@ export default function App() {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    if (captureVideoRef.current) {
+      captureVideoRef.current.pause();
+      captureVideoRef.current.srcObject = null;
+    }
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    isSharingRef.current = false;
+    isPausedRef.current = false;
     setIsSharing(false);
     setIsPaused(false);
-    setMotionDetected(false);
     setSelectingRegion(false);
-    lastSignatureRef.current = null;
-    prevSampleRef.current = null;
-    pendingActionSinceRef.current = null;
   }, []);
 
   const drawCroppedFrame = useCallback(
@@ -236,7 +261,7 @@ export default function App() {
       targetH: number,
       ctx: CanvasRenderingContext2D,
     ) => {
-      const r = cropRegion ?? { x: 0, y: 0, w: 1, h: 1 };
+      const r = cropRegionRef.current ?? { x: 0, y: 0, w: 1, h: 1 };
       ctx.drawImage(
         source,
         r.x * natW,
@@ -249,7 +274,7 @@ export default function App() {
         targetH,
       );
     },
-    [cropRegion],
+    [],
   );
 
   const analyzeImage = useCallback(
@@ -257,13 +282,22 @@ export default function App() {
       imageBase64: string,
       mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
       label: string,
-    ) => {
-      if (inFlightRef.current) return;
+    ): Promise<boolean> => {
+      if (inFlightRef.current) return false;
       inFlightRef.current = true;
       setIsAnalyzing(true);
       setOverlayVisible(true);
       setErrorMessage(null);
-      if (settings.soundEnabled) playCaptureTick();
+
+      const liveSettings = settingsRef.current;
+      const prevRating = currentRatingRef.current;
+      const liveProfile = activeProfileRef.current;
+      const liveAllProfiles = allProfilesRef.current;
+      const liveCustomProfiles = customProfilesRef.current;
+      const liveEvents = eventsRef.current;
+      const liveNote = contextNoteRef.current.trim();
+
+      if (liveSettings.soundEnabled) playCaptureTick();
 
       try {
         const res = await fetch('/api/analyze-situation', {
@@ -272,23 +306,23 @@ export default function App() {
           body: JSON.stringify({
             imageBase64,
             mimeType,
-            model: settings.model,
-            previousRating: currentRating,
-            contextNote: contextNote.trim() || undefined,
+            model: liveSettings.model,
+            previousRating: prevRating,
+            contextNote: liveNote || undefined,
             activeProfile: {
-              id: activeProfile.id,
-              name: activeProfile.name,
-              genre: activeProfile.genre,
-              focusInstructions: activeProfile.focusInstructions,
-              metrics: activeProfile.metrics,
+              id: liveProfile.id,
+              name: liveProfile.name,
+              genre: liveProfile.genre,
+              focusInstructions: liveProfile.focusInstructions,
+              metrics: liveProfile.metrics,
             },
-            availableProfiles: allProfiles.map((p) => ({
+            availableProfiles: liveAllProfiles.map((p) => ({
               id: p.id,
               name: p.name,
               genre: p.genre,
               detectionHints: p.detectionHints,
             })),
-            recentEvents: events.slice(-4).map((e) => ({
+            recentEvents: liveEvents.slice(-4).map((e) => ({
               detectedApp: e.detectedApp,
               situationSummary: e.situationSummary,
               rating: e.rating,
@@ -298,50 +332,50 @@ export default function App() {
 
         const data = (await res.json()) as Partial<SituationAnalysis> & { error?: string };
         if (!res.ok) {
-          throw new Error(data.error || 'Could not analyze this frame.');
+          throw new Error(data.error || 'Could not rate this frame.');
         }
 
-        const nextRating = typeof data.rating === 'number' ? data.rating : currentRating;
+        const nextRating = typeof data.rating === 'number' ? data.rating : prevRating;
         const delta =
-          typeof data.performanceDelta === 'number' ? data.performanceDelta : nextRating - currentRating;
+          typeof data.performanceDelta === 'number' ? data.performanceDelta : nextRating - prevRating;
 
         const suggestedId = data.suggestedProfileId || 'auto';
         const autoSwitched =
-          settings.autoSwitchProfile &&
-          !data.isUncertain &&
-          (data.confidence ?? 0) >= 75 &&
+          liveSettings.autoSwitchProfile &&
           suggestedId !== 'auto' &&
-          suggestedId !== activeProfileId &&
-          allProfiles.some((p) => p.id === suggestedId);
+          suggestedId !== activeProfileIdRef.current &&
+          liveAllProfiles.some((p) => p.id === suggestedId);
 
         const resolvedProfile = autoSwitched
-          ? findProfile(suggestedId, customProfiles)
-          : activeProfile;
+          ? findProfile(suggestedId, liveCustomProfiles)
+          : liveProfile;
 
         if (autoSwitched) {
+          activeProfileIdRef.current = suggestedId;
           setActiveProfileId(suggestedId);
         }
 
         const event: AnalysisEvent = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          eventNumber: events.length + 1,
+          eventNumber: liveEvents.length + 1,
           timestamp: Date.now(),
           profileId: resolvedProfile.id,
           profileName: resolvedProfile.name,
-          previousRating: currentRating,
+          previousRating: prevRating,
           sourceLabel: label,
           detectedApp: data.detectedApp || 'Unknown',
           detectedGenre: data.detectedGenre || 'General',
           suggestedProfileId: suggestedId,
-          confidence: data.confidence ?? 50,
-          isUncertain: Boolean(data.isUncertain),
-          uncertaintyReason: data.uncertaintyReason || '',
-          situationSummary: data.situationSummary || 'Analyzing current situation.',
+          confidence: data.confidence ?? 70,
+          isUncertain: false,
+          uncertaintyReason: '',
+          situationSummary: data.situationSummary || 'Reading current situation.',
           observedFacts: Array.isArray(data.observedFacts) ? data.observedFacts : [],
           interpretation: data.interpretation || '',
           feedbackTitle: data.feedbackTitle || 'Situation read',
           feedbackMessage: data.feedbackMessage || '',
           feedbackTone: data.feedbackTone || 'neutral',
+          moveRating: data.moveRating,
           isMistake: Boolean(data.isMistake),
           isBestDecision: Boolean(data.isBestDecision),
           performanceDelta: delta,
@@ -352,180 +386,106 @@ export default function App() {
           improvementTip: data.improvementTip || '',
         };
 
+        currentRatingRef.current = nextRating;
+        eventsRef.current = [...liveEvents, event];
         setEvents((prev) => [...prev, event]);
         setCurrentRating(nextRating);
-        if (settings.soundEnabled && !event.isUncertain) {
+        if (liveSettings.soundEnabled) {
           playFeedbackTone(event.feedbackTone);
         }
+        return true;
       } catch (err: unknown) {
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to analyze screen frame.');
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to rate screen frame.');
+        return false;
       } finally {
         setIsAnalyzing(false);
-        setMotionDetected(false);
-        lastEvalFinishedAtRef.current = Date.now();
         inFlightRef.current = false;
       }
     },
-    [
-      activeProfile,
-      activeProfileId,
-      allProfiles,
-      contextNote,
-      currentRating,
-      customProfiles,
-      events,
-      settings.autoSwitchProfile,
-      settings.model,
-      settings.soundEnabled,
-    ],
+    [],
   );
 
   const captureAndAnalyze = useCallback(
-    async (force = false) => {
-      if (inFlightRef.current) return;
-      if (isPaused && !force) return;
+    async (force = false): Promise<'ok' | 'error' | 'skip'> => {
+      if (inFlightRef.current) return 'skip';
+      if (isPausedRef.current && !force) return 'skip';
 
-      if (!isSharing && staticImageUrl) {
-        const match = staticImageUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,/);
+      const liveStatic = staticImageUrlRef.current;
+      if (!isSharingRef.current && liveStatic) {
+        const match = liveStatic.match(/^data:(image\/(?:jpeg|png|webp));base64,/);
         const rawMime = match?.[1];
         const safeMime: 'image/jpeg' | 'image/png' | 'image/webp' =
           rawMime === 'image/png' || rawMime === 'image/webp' ? rawMime : 'image/jpeg';
-        await analyzeImage(staticImageUrl, safeMime, sourceLabel || 'Uploaded screenshot');
-        return;
+        const ok = await analyzeImage(liveStatic, safeMime, sourceLabelRef.current || 'Uploaded screenshot');
+        return ok ? 'ok' : 'error';
       }
 
-      const video = videoRef.current;
-      if (!video || !isSharing || video.videoWidth === 0 || video.videoHeight === 0) return;
-
-      const sigCanvas = document.createElement('canvas');
-      sigCanvas.width = SAMPLE_WIDTH;
-      sigCanvas.height = SAMPLE_HEIGHT;
-      const sigCtx = sigCanvas.getContext('2d', { willReadFrequently: true });
-      if (sigCtx) {
-        drawCroppedFrame(video, video.videoWidth, video.videoHeight, SAMPLE_WIDTH, SAMPLE_HEIGHT, sigCtx);
-        const pixels = sigCtx.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data;
-        const signature = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
-        for (let i = 0; i < signature.length; i++) {
-          const offset = i * 4;
-          signature[i] = Math.round(
-            pixels[offset] * 0.299 + pixels[offset + 1] * 0.587 + pixels[offset + 2] * 0.114,
-          );
-        }
-
-        const threshold = SENSITIVITY_THRESHOLDS[settings.sensitivity].action;
-        if (!force && lastSignatureRef.current) {
-          let sum = 0;
-          for (let i = 0; i < signature.length; i++) {
-            sum += Math.abs(signature[i] - lastSignatureRef.current[i]);
-          }
-          if (sum / signature.length < threshold) return;
-        }
-        lastSignatureRef.current = signature;
-        prevSampleRef.current = signature;
+      const video = captureVideoRef.current ?? videoRef.current;
+      if (
+        !video ||
+        !isSharingRef.current ||
+        video.readyState < 2 ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        return 'skip';
       }
-      pendingActionSinceRef.current = null;
 
-      const cropW = video.videoWidth * (cropRegion?.w ?? 1);
-      const cropH = video.videoHeight * (cropRegion?.h ?? 1);
-      const scale = Math.min(1, settings.maxCaptureWidth / Math.max(1, cropW));
+      const crop = cropRegionRef.current;
+      const cropW = video.videoWidth * (crop?.w ?? 1);
+      const cropH = video.videoHeight * (crop?.h ?? 1);
+      const scale = Math.min(1, settingsRef.current.maxCaptureWidth / Math.max(1, cropW));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(cropW * scale));
       canvas.height = Math.max(1, Math.round(cropH * scale));
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) return 'skip';
 
       drawCroppedFrame(video, video.videoWidth, video.videoHeight, canvas.width, canvas.height, ctx);
-      const dataUrl = canvas.toDataURL('image/jpeg', settings.jpegQuality);
-      await analyzeImage(dataUrl, 'image/jpeg', sourceLabel || 'Shared screen');
+      const dataUrl = canvas.toDataURL('image/jpeg', settingsRef.current.jpegQuality);
+      const ok = await analyzeImage(dataUrl, 'image/jpeg', sourceLabelRef.current || 'Shared screen');
+      return ok ? 'ok' : 'error';
     },
-    [
-      analyzeImage,
-      cropRegion,
-      drawCroppedFrame,
-      isPaused,
-      isSharing,
-      settings.jpegQuality,
-      settings.maxCaptureWidth,
-      settings.sensitivity,
-      sourceLabel,
-      staticImageUrl,
-    ],
+    [analyzeImage, drawCroppedFrame],
   );
 
-  // Continuous motion/action detector for live screen sharing
+  // Continuous live rating loop — no motion checks, no baseline deadlock, no tab-hidden pauses
   useEffect(() => {
-    if (!settings.autoWatch || !isSharing || isPaused) {
-      setMotionDetected(false);
-      pendingActionSinceRef.current = null;
-      return;
-    }
+    if (!settings.autoWatch || !isSharing || isPaused) return;
 
-    const probeCanvas = document.createElement('canvas');
-    probeCanvas.width = SAMPLE_WIDTH;
-    probeCanvas.height = SAMPLE_HEIGHT;
-    const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
-    if (!probeCtx) return;
+    let cancelled = false;
+    let timerId: number | null = null;
 
-    const avgDiff = (a: Uint8Array, b: Uint8Array) => {
-      let s = 0;
-      for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
-      return s / a.length;
+    const schedule = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        void runLoop();
+      }, delayMs);
     };
 
-    const id = window.setInterval(() => {
-      if (settings.pauseWhenHidden && document.hidden) return;
-      const video = videoRef.current;
-      if (!video || video.videoWidth === 0 || video.videoHeight === 0) return;
-      if (inFlightRef.current) return;
-
-      drawCroppedFrame(video, video.videoWidth, video.videoHeight, SAMPLE_WIDTH, SAMPLE_HEIGHT, probeCtx);
-      const pixels = probeCtx.getImageData(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT).data;
-      const sample = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
-      for (let i = 0; i < sample.length; i++) {
-        const offset = i * 4;
-        sample[i] = Math.round(
-          pixels[offset] * 0.299 + pixels[offset + 1] * 0.587 + pixels[offset + 2] * 0.114,
-        );
+    const runLoop = async () => {
+      if (cancelled || !isSharingRef.current || isPausedRef.current) return;
+      const result = await captureAndAnalyze(false);
+      if (cancelled) return;
+      if (result === 'skip') {
+        schedule(VIDEO_READY_POLL_MS);
+        return;
       }
-
-      const baseline = lastSignatureRef.current;
-      const prev = prevSampleRef.current;
-      prevSampleRef.current = sample;
-      if (!baseline) return;
-
-      const { action: actionThresh, settle: settleThresh } = SENSITIVITY_THRESHOLDS[settings.sensitivity];
-      const diffFromLast = avgDiff(sample, baseline);
-      const diffFromPrev = prev ? avgDiff(sample, prev) : 0;
-      const now = Date.now();
-      const cooldownOk = now - lastEvalFinishedAtRef.current >= settings.cooldownSeconds * 1000;
-
-      if (diffFromLast >= actionThresh) {
-        if (pendingActionSinceRef.current === null) pendingActionSinceRef.current = now;
-        setMotionDetected(true);
-        const elapsed = now - pendingActionSinceRef.current;
-        const settled = diffFromPrev < settleThresh || elapsed >= 1300;
-        if (settled && cooldownOk) {
-          pendingActionSinceRef.current = null;
-          setMotionDetected(false);
-          void captureAndAnalyze(true);
-        }
-      } else {
-        pendingActionSinceRef.current = null;
-        setMotionDetected(false);
+      if (result === 'error') {
+        schedule(ERROR_RETRY_MS);
+        return;
       }
-    }, SAMPLE_POLL_MS);
+      const nextDelay = Math.max(LIVE_TICK_YIELD_MS, settingsRef.current.cooldownSeconds * 1000);
+      schedule(nextDelay);
+    };
 
-    return () => window.clearInterval(id);
-  }, [
-    captureAndAnalyze,
-    drawCroppedFrame,
-    isPaused,
-    isSharing,
-    settings.autoWatch,
-    settings.cooldownSeconds,
-    settings.pauseWhenHidden,
-    settings.sensitivity,
-  ]);
+    schedule(LIVE_TICK_YIELD_MS);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [captureAndAnalyze, isPaused, isSharing, settings.autoWatch]);
 
   // Keyboard shortcut: Space to force-analyze
   useEffect(() => {
@@ -601,18 +561,25 @@ export default function App() {
         });
       }
 
+      // Attach stream to persistent offscreen capture video so rating works across all views & background tabs
+      if (!captureVideoRef.current) {
+        const hiddenVideo = document.createElement('video');
+        hiddenVideo.muted = true;
+        hiddenVideo.playsInline = true;
+        hiddenVideo.autoplay = true;
+        captureVideoRef.current = hiddenVideo;
+      }
+      captureVideoRef.current.srcObject = stream;
+      void captureVideoRef.current.play().catch(() => {});
+
+      isSharingRef.current = true;
+      isPausedRef.current = false;
+      staticImageUrlRef.current = null;
       setStaticImageUrl(null);
-      lastSignatureRef.current = null;
-      prevSampleRef.current = null;
-      pendingActionSinceRef.current = null;
       setIsSharing(true);
       setIsPaused(false);
       setOverlayVisible(true);
       setView('monitor');
-
-      window.setTimeout(() => {
-        void captureAndAnalyze(true);
-      }, 900);
     } catch (err: unknown) {
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError') {
@@ -912,7 +879,7 @@ export default function App() {
                 <span className="font-mono text-[#f2ede4] text-xl font-medium">{currentRating}</span>
                 <span className={`font-medium ${currentTier.colorClass}`}>{currentTier.label}</span>
                 <span aria-hidden="true">·</span>
-                <span>{events.length} {events.length === 1 ? 'check' : 'checks'}</span>
+                <span>{events.length} {events.length === 1 ? 'rating' : 'ratings'}</span>
               </div>
             </div>
 
@@ -1046,7 +1013,7 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-[#f2ede4]/12 text-xs font-medium text-[#f2ede4] transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                     >
                       <Camera className="w-3.5 h-3.5" />
-                      {isAnalyzing ? 'Checking...' : 'Check now'}
+                      {isAnalyzing ? 'Rating...' : 'Rate now'}
                     </button>
 
                     {hasSource && (
@@ -1078,11 +1045,11 @@ export default function App() {
                     >
                       {settings.autoWatch
                         ? isPaused
-                          ? 'Auto paused'
-                          : motionDetected
-                            ? 'Movement seen'
-                            : `Auto · ${settings.cooldownSeconds}s`
-                        : 'Auto off'}
+                          ? 'Live paused'
+                          : settings.cooldownSeconds === 0
+                            ? 'Live · Instant'
+                            : `Live · ${settings.cooldownSeconds}s`
+                        : 'Live off'}
                     </button>
                   </div>
 
@@ -1171,7 +1138,7 @@ export default function App() {
                 <p className="text-[11px] text-[#847b71] px-0.5">
                   Corners: <span className="font-mono text-[#b4aba0]">TL</span> top-left · <span className="font-mono text-[#b4aba0]">TR</span> top-right · <span className="font-mono text-[#b4aba0]">BL</span> bottom-left · <span className="font-mono text-[#b4aba0]">BR</span> bottom-right
                   <span className="mx-1.5" aria-hidden="true">·</span>
-                  Press <span className="font-mono text-[#b4aba0]">Space</span> to check a frame now.
+                  Press <span className="font-mono text-[#b4aba0]">Space</span> to rate a frame now.
                 </p>
               </div>
 
@@ -1192,14 +1159,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  {latestEvent?.isUncertain ? (
-                    <div className="flex items-start gap-2.5 text-sm text-[#f0c068] py-1">
-                      <HelpCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                      <span className="leading-relaxed">
-                        Hard to read clearly: {latestEvent.uncertaintyReason || 'waiting for a sharper moment on screen.'}
-                      </span>
-                    </div>
-                  ) : latestEvent ? (
+                  {latestEvent ? (
                     <>
                       <div className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
@@ -1281,24 +1241,20 @@ export default function App() {
                     <div className="divide-y divide-[#f2ede4]/8 max-h-[300px] overflow-y-auto pr-1">
                       {visibleFeed.slice(0, 8).map((ev) => {
                         const toneText =
-                          ev.isUncertain
-                            ? 'text-[#847b71]'
-                            : ev.feedbackTone === 'positive'
-                              ? 'text-[#7cd09a]'
-                              : ev.feedbackTone === 'critical'
-                                ? 'text-[#eb8a7c]'
-                                : ev.feedbackTone === 'warning'
-                                  ? 'text-[#f0c068]'
-                                  : 'text-[#e5a23a]';
+                          ev.feedbackTone === 'positive'
+                            ? 'text-[#7cd09a]'
+                            : ev.feedbackTone === 'critical'
+                              ? 'text-[#eb8a7c]'
+                              : ev.feedbackTone === 'warning'
+                                ? 'text-[#f0c068]'
+                                : 'text-[#e5a23a]';
                         return (
                           <div key={ev.id} className="py-3.5 first:pt-1 last:pb-0">
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2 min-w-0">
-                                {!ev.isUncertain && (
-                                  <MoveRatingIcon rating={deriveMoveRating(ev)} size="sm" />
-                                )}
+                                <MoveRatingIcon rating={deriveMoveRating(ev)} size="sm" />
                                 <p className={`text-xs font-semibold truncate ${toneText}`}>
-                                  {ev.isUncertain ? 'Hard to read' : ev.feedbackTitle}
+                                  {ev.feedbackTitle}
                                 </p>
                               </div>
                               <span
@@ -1315,7 +1271,7 @@ export default function App() {
                               </span>
                             </div>
                             <p className="mt-1 text-xs text-[#d4ccc2] leading-relaxed">
-                              {ev.isUncertain ? ev.uncertaintyReason : ev.feedbackMessage}
+                              {ev.feedbackMessage}
                             </p>
                           </div>
                         );

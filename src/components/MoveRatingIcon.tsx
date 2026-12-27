@@ -71,7 +71,6 @@ export const MOVE_RATING_META: Record<MoveRating, MoveRatingMeta> = {
 export function deriveMoveRating(
   event: Pick<SituationAnalysis | AnalysisEvent, 'moveRating' | 'isUncertain' | 'performanceDelta' | 'isBestDecision' | 'isMistake'>,
 ): MoveRating {
-  if (event.isUncertain) return 'neutral';
   if (event.moveRating && event.moveRating in MOVE_RATING_META) {
     return event.moveRating;
   }

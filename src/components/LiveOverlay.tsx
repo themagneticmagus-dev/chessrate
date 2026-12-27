@@ -1,4 +1,4 @@
-import { HelpCircle, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { MOVE_RATING_META, MoveRatingIcon, deriveMoveRating } from './MoveRatingIcon';
 import { resolveTier } from '../data/profiles';
 import type {
@@ -53,10 +53,10 @@ export function LiveOverlay({
             </div>
             <div className="min-w-0 flex-1">
               <p className="font-display text-base font-medium text-[#f2ede4] leading-tight">
-                Taking a look...
+                Rating...
               </p>
               <p className="text-xs text-[#b4aba0] mt-0.5 truncate">
-                Checking what’s on screen right now
+                Reading what’s on screen right now
               </p>
             </div>
           </div>
@@ -98,7 +98,7 @@ export function LiveOverlay({
         <div className="p-4 space-y-2.5">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              {!event.isUncertain && <MoveRatingIcon rating={moveRating} size="lg" />}
+              <MoveRatingIcon rating={moveRating} size="lg" />
               <div className="min-w-0">
                 <div className="flex items-baseline gap-2 tabular-nums">
                   <span className="font-mono text-2xl font-semibold text-[#f2ede4] leading-none">
@@ -145,28 +145,17 @@ export function LiveOverlay({
             )}
           </div>
 
-          {event.isUncertain ? (
-            <div className="flex items-start gap-2 text-xs text-[#d4ccc2] pt-1 border-t border-[#f2ede4]/10">
-              <HelpCircle className="w-3.5 h-3.5 text-[#f0c068] shrink-0 mt-0.5" />
-              <span>
-                Hard to tell: {event.uncertaintyReason || 'the screen looks blurry or mid-transition.'}
-              </span>
-            </div>
-          ) : (
-            <>
-              <p className={`text-xs font-semibold leading-snug ${meta.textClass}`}>
-                {meta.label} · {event.feedbackTitle}
-              </p>
-              <p className="text-xs leading-relaxed text-[#ece6dc]">
-                {event.feedbackMessage}
-              </p>
-              {event.improvementTip && (
-                <p className="pt-2 border-t border-[#f2ede4]/10 text-[11px] text-[#b4aba0] leading-snug">
-                  <span className="text-[#847b71] mr-1.5">Next:</span>
-                  <span className="text-[#f2ede4]">{event.improvementTip}</span>
-                </p>
-              )}
-            </>
+          <p className={`text-xs font-semibold leading-snug ${meta.textClass}`}>
+            {meta.label} · {event.feedbackTitle}
+          </p>
+          <p className="text-xs leading-relaxed text-[#ece6dc]">
+            {event.feedbackMessage}
+          </p>
+          {event.improvementTip && (
+            <p className="pt-2 border-t border-[#f2ede4]/10 text-[11px] text-[#b4aba0] leading-snug">
+              <span className="text-[#847b71] mr-1.5">Next:</span>
+              <span className="text-[#f2ede4]">{event.improvementTip}</span>
+            </p>
           )}
         </div>
       </div>

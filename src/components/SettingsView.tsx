@@ -3,7 +3,6 @@ import type {
   AnalyzerSettings,
   FeedbackVerbosity,
   ModelChoice,
-  SensitivityLevel,
 } from '../types/situation';
 
 interface SettingsViewProps {
@@ -38,7 +37,7 @@ export function SettingsView({
             Settings
           </h2>
           <p className="mt-1.5 text-sm text-[#b4aba0]">
-            Adjust how often it checks your screen, how ratings work, and what gets saved.
+            Adjust how often it rates your screen, how ratings work, and what gets saved.
           </p>
         </div>
 
@@ -54,38 +53,16 @@ export function SettingsView({
       {/* Timing & Capture */}
       <section className="pt-8 border-t border-[#f2ede4]/10 space-y-6">
         <h3 className="font-display text-xl font-medium text-[#f2ede4]">
-          Screen checks
+          Live rating
         </h3>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
           <div>
             <label className="block text-xs font-medium text-[#b4aba0] mb-2">
-              How big a change triggers a check
-            </label>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#1c1a18] border border-[#f2ede4]/10">
-              {(['low', 'balanced', 'high'] as SensitivityLevel[]).map((lvl) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => patch('sensitivity', lvl)}
-                  className={`py-2 rounded-md text-xs font-medium capitalize transition-colors cursor-pointer ${
-                    settings.sensitivity === lvl
-                      ? 'bg-[#e5a23a] text-[#181410] font-semibold'
-                      : 'text-[#b4aba0] hover:text-[#f2ede4]'
-                  }`}
-                >
-                  {lvl}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-[#b4aba0] mb-2">
-              Wait between checks
+              Wait between ratings
             </label>
             <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#1c1a18] border border-[#f2ede4]/10">
-              {[2, 4, 8, 15].map((sec) => (
+              {[0, 2, 4, 8].map((sec) => (
                 <button
                   key={sec}
                   type="button"
@@ -96,7 +73,7 @@ export function SettingsView({
                       : 'text-[#b4aba0] hover:text-[#f2ede4]'
                   }`}
                 >
-                  {sec}s
+                  {sec === 0 ? 'Instant' : `${sec}s`}
                 </button>
               ))}
             </div>
@@ -165,7 +142,7 @@ export function SettingsView({
               {
                 id: 'gemini-3.5-flash-lite',
                 label: 'Quick (default)',
-                desc: 'Fastest replies with minimal delay — built for live screen checks during matches.',
+                desc: 'Fastest replies with minimal delay — built for live screen ratings during matches.',
               },
               {
                 id: 'gemini-helium',
@@ -269,17 +246,12 @@ export function SettingsView({
               {
                 key: 'autoSwitchProfile',
                 title: 'Switch game profiles automatically',
-                desc: 'Changes the active profile on its own when it’s fairly sure what you’re playing.',
+                desc: 'Changes the active profile on its own when it spots a different game.',
               },
               {
                 key: 'blurPreview',
                 title: 'Blur the preview here',
                 desc: 'Keeps the preview blurred in this window while still reading the screen.',
-              },
-              {
-                key: 'pauseWhenHidden',
-                title: 'Pause when you leave this tab',
-                desc: 'Saves battery and avoids unnecessary checks while you’re doing something else.',
               },
               {
                 key: 'soundEnabled',

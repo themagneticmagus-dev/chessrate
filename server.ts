@@ -68,14 +68,14 @@ Rules:
 2. Keep every field crisp and short (speed matters for live coaching):
    - "observedFacts": 2–3 short visible details on screen (health bars, labels, timers, enemy positions, resources, ammo, errors, clash odds).
    - "interpretation": 1 short sentence on what those details mean right now.
-3. Be honest when it's unclear: if the frame is blurry, dark, loading, mid-transition, or just an idle desktop, set "isUncertain": true, say briefly why in "uncertaintyReason", keep "confidence" under 55, set "performanceDelta": 0, "moveRating": "neutral", and don't guess or invent action.
+3. Always rate what is on screen right now. Do NOT refuse, hold back, or set "isUncertain": true — set "isUncertain": false and "uncertaintyReason": "" and give your best honest live read and rating based on what you see.
 4. Spot the game or app in "detectedApp" and its genre in "detectedGenre", and pick the closest profile ID from the provided list for "suggestedProfileId".
-5. Score 3 to 5 metrics strictly from the active profile's list that actually apply to what's on screen (never force aim on a menu). Each score is 0–100 with a short plain note.
-6. Tag each moment with one "moveRating" badge:
+5. Score 3 to 5 metrics strictly from the active profile's list that actually apply to what's on screen. Each score is 0–100 with a short plain note.
+6. Always tag each moment with one "moveRating" badge:
    - "brilliant" (!!): clever, high-upside or clutch play (+25 to +65)
    - "great" (!): strong decision in a tough spot (+14 to +30)
    - "best" (★): solid, textbook optimal choice (+5 to +18)
-   - "neutral": menu, transition, idle, or unclear (0)
+   - "neutral": calm menu, loading, or completely blank frame (0)
    - "inaccuracy" (?!): slightly suboptimal or missed chance (-5 to -20)
    - "mistake" (?): clear error that hurts your spot (-20 to -45)
    - "blunder" (??): costly error or thrown lead (-45 to -90)
@@ -89,7 +89,7 @@ const ANALYZE_SCHEMA = {
     detectedGenre: { type: 'string', description: 'Genre or app category.' },
     suggestedProfileId: { type: 'string', description: 'Best matching profile ID from the provided list.' },
     confidence: { type: 'number', description: 'Recognition confidence from 0 to 100.' },
-    isUncertain: { type: 'boolean', description: 'True when visual context is insufficient, blurry, loading, or ambiguous.' },
+    isUncertain: { type: 'boolean', description: 'Always false — rate what is visible on screen.' },
     uncertaintyReason: { type: 'string', description: 'Brief explanation if uncertain, otherwise empty string.' },
     situationSummary: { type: 'string', description: 'One concise sentence summarizing the current situation.' },
     observedFacts: {
@@ -237,7 +237,7 @@ function handleGeminiError(res: express.Response, err: unknown, contextLabel: st
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   app.post('/api/analyze-situation', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -257,7 +257,7 @@ async function startServer(): Promise<void> {
 
     const mimeCandidate = typeof body.mimeType === 'string' ? body.mimeType.trim() : 'image/jpeg';
     const mimeType = ALLOWED_MIME_TYPES.has(mimeCandidate) ? mimeCandidate : 'image/jpeg';
-    const cleanBase64 = rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64;
+    const cleanBase64 = (rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64).replace(/\s+/g, '');
     const model = resolveModel(body.model);
     const previousRating = clamp(
       typeof body.previousRating === 'number' ? body.previousRating : 1000,
@@ -324,7 +324,7 @@ async function startServer(): Promise<void> {
       promptParts.push(`Recent observed timeline:\n${recentEvents}`);
     }
     promptParts.push(
-      'Analyze this screen frame now. Separate directly observable facts/OCR from your tactical interpretation. Flag uncertainty honestly if the scene is unclear or non-actionable.',
+      'Rate this screen frame right now. Give concrete visible facts, a concise read, a moveRating badge, and a fair performanceDelta without refusing or holding back.',
     );
 
     try {
@@ -360,38 +360,36 @@ async function startServer(): Promise<void> {
       }
 
       const parsed = extractJsonObject(rawText);
-      const isUncertain = Boolean(parsed.isUncertain);
+      const isUncertain = false;
       const rawDelta = typeof parsed.performanceDelta === 'number' ? parsed.performanceDelta : 0;
-      const performanceDelta = isUncertain ? 0 : Math.round(clamp(rawDelta, -90, 65));
+      const performanceDelta = Math.round(clamp(rawDelta, -90, 65));
       const rating = Math.round(clamp(previousRating + performanceDelta, 0, 3000));
       const overallScore = Math.round(
         clamp(typeof parsed.overallScore === 'number' ? parsed.overallScore : 50, 0, 100),
       );
       const confidence = Math.round(
-        clamp(typeof parsed.confidence === 'number' ? parsed.confidence : 50, 0, 100),
+        clamp(typeof parsed.confidence === 'number' ? parsed.confidence : 70, 0, 100),
       );
       const rawTone = typeof parsed.feedbackTone === 'string' ? parsed.feedbackTone : 'neutral';
       const feedbackTone: FeedbackTone = ALLOWED_TONES.has(rawTone)
         ? (rawTone as FeedbackTone)
         : 'neutral';
       const rawMoveRating = typeof parsed.moveRating === 'string' ? parsed.moveRating.toLowerCase() : '';
-      const moveRating: MoveRating = isUncertain
-        ? 'neutral'
-        : ALLOWED_MOVE_RATINGS.has(rawMoveRating)
-          ? (rawMoveRating as MoveRating)
-          : performanceDelta >= 35
-            ? 'brilliant'
-            : performanceDelta >= 20
-              ? 'great'
-              : performanceDelta >= 5
-                ? 'best'
-                : performanceDelta <= -45
-                  ? 'blunder'
-                  : performanceDelta <= -22
-                    ? 'mistake'
-                    : performanceDelta < 0
-                      ? 'inaccuracy'
-                      : 'neutral';
+      const moveRating: MoveRating = ALLOWED_MOVE_RATINGS.has(rawMoveRating)
+        ? (rawMoveRating as MoveRating)
+        : performanceDelta >= 35
+          ? 'brilliant'
+          : performanceDelta >= 20
+            ? 'great'
+            : performanceDelta >= 5
+              ? 'best'
+              : performanceDelta <= -45
+                ? 'blunder'
+                : performanceDelta <= -22
+                  ? 'mistake'
+                  : performanceDelta < 0
+                    ? 'inaccuracy'
+                    : 'neutral';
 
       const observedFacts = Array.isArray(parsed.observedFacts)
         ? parsed.observedFacts

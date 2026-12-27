@@ -277,14 +277,14 @@ export const BUILT_IN_PROFILES: GameProfile[] = [
 
 export const DEFAULT_SETTINGS: AnalyzerSettings = {
   autoWatch: true,
-  cooldownSeconds: 2,
-  sensitivity: 'balanced',
+  cooldownSeconds: 0,
+  sensitivity: 'high',
   feedbackVerbosity: 'all',
   autoSwitchProfile: true,
   maxCaptureWidth: 960,
   jpegQuality: 0.7,
   blurPreview: false,
-  pauseWhenHidden: true,
+  pauseWhenHidden: false,
   soundEnabled: true,
   model: 'gemini-3.5-flash-lite',
   startingRating: 1000,

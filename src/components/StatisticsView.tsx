@@ -233,7 +233,7 @@ export function StatisticsView({
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-[#b4aba0]">
-                    Averaged across {area.count} {area.count === 1 ? 'check' : 'checks'}.
+                    Averaged across {area.count} {area.count === 1 ? 'rating' : 'ratings'}.
                   </p>
                 </li>
               ))}

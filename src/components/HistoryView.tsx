@@ -146,7 +146,7 @@ export function HistoryView({
                       minute: '2-digit',
                     })}
                     <span className="mx-1" aria-hidden="true">·</span>
-                    {s.events.length} checks
+                    {s.events.length} {s.events.length === 1 ? 'rating' : 'ratings'}
                   </span>
                   <span className={`font-mono tabular-nums shrink-0 ${tier.colorClass}`}>
                     {tier.label} ({delta >= 0 ? '+' : ''}
