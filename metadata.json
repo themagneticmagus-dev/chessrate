@@ -1,0 +1,6 @@
+{
+  "name": "Tempo",
+  "description": "Real-time AI Move Evaluator that rates any decision, strategy choice, or board move using chess-style classifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
