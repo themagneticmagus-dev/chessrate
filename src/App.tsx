@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { AdvantageBar, formatEval } from './components/AdvantageBar';
 import { HistoryLedger } from './components/HistoryLedger';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { ResultModal } from './components/ResultModal';
 import { StreamOverlay } from './components/StreamOverlay';
 import { playRatingTone, playWoodClick } from './lib/audio';
@@ -836,6 +838,8 @@ export default function App() {
                     Fullscreen
                   </button>
 
+                  <PWAInstallButton />
+
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -925,6 +929,8 @@ export default function App() {
           />,
           pipContainer,
         )}
+      {/* Offline connectivity banner */}
+      <OfflineIndicator />
     </div>
   );
 }
