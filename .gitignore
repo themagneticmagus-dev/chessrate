@@ -8,3 +8,9 @@ coverage/
 *.log
 .env*
 !.env.example
+desktop/node_modules/
+desktop/release/
+desktop/build/
+android-app/node_modules/
+android-app/android/
+android-app/www/

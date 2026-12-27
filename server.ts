@@ -8,22 +8,46 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const ALLOWED_RATINGS = new Set([
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_MODELS = new Set(['gemini-helium', 'gemini-3.5-flash-lite']);
+const ALLOWED_TONES = new Set(['positive', 'neutral', 'warning', 'critical']);
+const ALLOWED_MOVE_RATINGS = new Set([
   'brilliant',
   'great',
   'best',
   'inaccuracy',
   'mistake',
   'blunder',
+  'neutral',
 ]);
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-type ValidRating = 'brilliant' | 'great' | 'best' | 'inaccuracy' | 'mistake' | 'blunder';
+type FeedbackTone = 'positive' | 'neutral' | 'warning' | 'critical';
+type MoveRating = 'brilliant' | 'great' | 'best' | 'inaccuracy' | 'mistake' | 'blunder' | 'neutral';
 
-interface EvalHistoryEntry {
-  action?: unknown;
+interface ProfileMetricInput {
+  key?: unknown;
+  label?: unknown;
+  description?: unknown;
+}
+
+interface ProfileSummaryInput {
+  id?: unknown;
+  name?: unknown;
+  genre?: unknown;
+  detectionHints?: unknown;
+}
+
+interface EventSummaryInput {
+  detectedApp?: unknown;
+  situationSummary?: unknown;
+  feedbackTitle?: unknown;
+  feedbackMessage?: unknown;
   rating?: unknown;
-  evalScore?: unknown;
+  overallScore?: unknown;
+  isMistake?: unknown;
+  isBestDecision?: unknown;
+  performanceDelta?: unknown;
+  metrics?: unknown;
 }
 
 const ai = new GoogleGenAI({
@@ -31,94 +55,142 @@ const ai = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
-const SYSTEM_INSTRUCTION = `You are Tempo, a sharp, entertaining live-stream AI Move Evaluator.
-You are watching a live shared screen (could be a game, coding editor, spreadsheet, design canvas, browser tab, email draft, video call, slide deck, or anything else).
-Inspect what the user is currently doing or just did on screen and assign EXACTLY ONE chess classification:
+const ANALYZE_SYSTEM_INSTRUCTION = `You are a sharp, calm human coach sitting next to the user while they play or work on their screen.
+You know practically any game (Roblox, Limbus Company, Minecraft, shooters, fighters, strategy, rhythm, survival, RPGs) as well as everyday apps (code editors, design tools, spreadsheets, writing).
 
-- "brilliant" (!!): A clever, non-obvious sacrifice, bold creative pivot, or unexpectedly high-reward play.
-- "great" (!): The single critical best decision in a high-pressure or tricky spot.
-- "best" (★): The optimal, textbook, clean, well-executed choice or state.
-- "inaccuracy" (?!): Suboptimal; understandable, yet misses a clearly stronger option, polish, or efficiency win.
-- "mistake" (?): A clear error, risky choice, bug, messy move, or wasted tempo that hurts the user's position.
-- "blunder" (??): A catastrophic error, obvious miss, broken state, or major self-own that ruins their advantage.
+Voice & Tone (important):
+- Talk like a real person — natural, direct, second-person ("you", "your"), short sentences.
+- Never sound like a corporate report or a bot. Avoid phrases like "It appears that", "The user is", "optimal tactical execution", "utilizing", "demonstrates", "solidifies", or generic cheerleading ("Great job!").
+- Be specific about what's actually visible and explain briefly WHY it worked or hurt.
 
-Scoring rules:
-- Identify the specific, concrete action visible on screen in "action" (short 4–10 words, e.g. "Left 14 unread tabs open during demo" or "Queued clean defensive formation on mid lane").
-- Return "evalScore" as a number from -10.0 to +10.0 representing the user's resulting advantage (0.0 = dead even, positive = winning/strong position, negative = losing/weak position).
-- Make the shift relative to previousEval realistic:
-  - brilliant: +2.0 to +4.5 gain
-  - great: +1.0 to +2.8 gain
-  - best: +0.3 to +1.4 gain (or holding steady at a big lead)
-  - inaccuracy: -0.4 to -1.5 drop
-  - mistake: -1.5 to -3.6 drop
-  - blunder: -3.6 to -8.0 drop
-- Be witty, direct, and honest — like a grandmaster commentator casting a live stream.
-- "explanation": Write a punchy 1–2 sentence overlay caption (max 34 words) explaining why this screen state/action earned that rating and what the best move would have been.
-- "bestMove": A short 3–7 word phrase naming the optimal next move.
+Rules:
+1. Never assume chess or use chess Elo terminology. Use the GameRate performance rating (0–2600+: 0-400 Beginner, 400-800 Novice, 800-1200 Developing, 1200-1600 Intermediate, 1600-2000 Advanced, 2000-2200 Expert, 2200-2400 Master, 2400+ Exceptional).
+2. Keep every field crisp and short (speed matters for live coaching):
+   - "observedFacts": 2–3 short visible details on screen (health bars, labels, timers, enemy positions, resources, ammo, errors, clash odds).
+   - "interpretation": 1 short sentence on what those details mean right now.
+3. Be honest when it's unclear: if the frame is blurry, dark, loading, mid-transition, or just an idle desktop, set "isUncertain": true, say briefly why in "uncertaintyReason", keep "confidence" under 55, set "performanceDelta": 0, "moveRating": "neutral", and don't guess or invent action.
+4. Spot the game or app in "detectedApp" and its genre in "detectedGenre", and pick the closest profile ID from the provided list for "suggestedProfileId".
+5. Score 3 to 5 metrics strictly from the active profile's list that actually apply to what's on screen (never force aim on a menu). Each score is 0–100 with a short plain note.
+6. Tag each moment with one "moveRating" badge:
+   - "brilliant" (!!): clever, high-upside or clutch play (+25 to +65)
+   - "great" (!): strong decision in a tough spot (+14 to +30)
+   - "best" (★): solid, textbook optimal choice (+5 to +18)
+   - "neutral": menu, transition, idle, or unclear (0)
+   - "inaccuracy" (?!): slightly suboptimal or missed chance (-5 to -20)
+   - "mistake" (?): clear error that hurts your spot (-20 to -45)
+   - "blunder" (??): costly error or thrown lead (-45 to -90)
 
-Always respond strictly in JSON matching the provided schema.`;
+Respond strictly in JSON matching the schema.`;
 
-const RESPONSE_SCHEMA = {
+const ANALYZE_SCHEMA = {
   type: 'object',
   properties: {
-    action: {
+    detectedApp: { type: 'string', description: 'Identified game or application name, or Unknown.' },
+    detectedGenre: { type: 'string', description: 'Genre or app category.' },
+    suggestedProfileId: { type: 'string', description: 'Best matching profile ID from the provided list.' },
+    confidence: { type: 'number', description: 'Recognition confidence from 0 to 100.' },
+    isUncertain: { type: 'boolean', description: 'True when visual context is insufficient, blurry, loading, or ambiguous.' },
+    uncertaintyReason: { type: 'string', description: 'Brief explanation if uncertain, otherwise empty string.' },
+    situationSummary: { type: 'string', description: 'One concise sentence summarizing the current situation.' },
+    observedFacts: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '2-4 verifiable visual or OCR facts directly visible on screen.',
+    },
+    interpretation: { type: 'string', description: 'AI tactical interpretation of the situation.' },
+    feedbackTitle: { type: 'string', description: 'Short 3-6 word coaching headline.' },
+    feedbackMessage: { type: 'string', description: 'Specific 1-2 sentence explanation of WHY this move/state is good or bad.' },
+    feedbackTone: { type: 'string', enum: ['positive', 'neutral', 'warning', 'critical'] },
+    moveRating: {
       type: 'string',
-      description: 'Concise 4-10 word description of the action or state visible on screen.',
+      enum: ['brilliant', 'great', 'best', 'inaccuracy', 'mistake', 'blunder', 'neutral'],
     },
-    rating: {
-      type: 'string',
-      enum: ['brilliant', 'great', 'best', 'inaccuracy', 'mistake', 'blunder'],
-      description: 'Exactly one chess move classification.',
+    isMistake: { type: 'boolean' },
+    isBestDecision: { type: 'boolean' },
+    performanceDelta: { type: 'number', description: 'Rating delta, typically between -90 and +65.' },
+    overallScore: { type: 'number', description: 'Situation execution score between 0 and 100.' },
+    metrics: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          key: { type: 'string' },
+          label: { type: 'string' },
+          score: { type: 'number' },
+          note: { type: 'string' },
+        },
+        required: ['key', 'label', 'score', 'note'],
+      },
     },
-    evalScore: {
-      type: 'number',
-      description: 'Resulting advantage score between -10.0 and +10.0.',
+    ocrHighlights: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Short key OCR text snippets detected on screen (HP, timers, resources, labels).',
     },
-    explanation: {
-      type: 'string',
-      description: 'Punchy 1-2 sentence commentary explaining the rating and best alternative.',
-    },
-    bestMove: {
-      type: 'string',
-      description: 'Concise 3-7 word label for the optimal move.',
-    },
+    improvementTip: { type: 'string', description: 'Concrete next-action tip (5-14 words).' },
   },
-  required: ['action', 'rating', 'evalScore', 'explanation', 'bestMove'],
+  required: [
+    'detectedApp',
+    'detectedGenre',
+    'suggestedProfileId',
+    'confidence',
+    'isUncertain',
+    'uncertaintyReason',
+    'situationSummary',
+    'observedFacts',
+    'interpretation',
+    'feedbackTitle',
+    'feedbackMessage',
+    'feedbackTone',
+    'moveRating',
+    'isMistake',
+    'isBestDecision',
+    'performanceDelta',
+    'overallScore',
+    'metrics',
+    'ocrHighlights',
+    'improvementTip',
+  ],
 };
 
-function clampScore(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(-10, Math.min(10, Math.round(value * 10) / 10));
-}
+const REPORT_SYSTEM_INSTRUCTION = `You are a thoughtful human coach wrapping up a session recap with the player.
+Using only the moments, ratings, and scores from the log, write a candid, grounded summary in natural conversational English ("you" / "your").
+No stiff buzzwords, no robotic phrasing, no made-up moments.
+Respond strictly in JSON matching the schema.`;
 
-function buildTextPrompt(body: Record<string, unknown>): string {
-  const goal = typeof body.goal === 'string' ? body.goal.trim().slice(0, 300) : '';
-  const previousEval = typeof body.previousEval === 'number' ? clampScore(body.previousEval) : 0;
+const REPORT_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string', description: 'Concise 2-3 sentence executive summary of the session.' },
+    bestMoment: { type: 'string', description: 'Strongest observed moment and why.' },
+    worstMoment: { type: 'string', description: 'Toughest or weakest observed moment.' },
+    biggestMistake: { type: 'string', description: 'Most costly mistake detected, or None detected.' },
+    bestDecision: { type: 'string', description: 'Smartest decision detected.' },
+    mostImpressiveAction: { type: 'string', description: 'Most impressive execution or recovery.' },
+    weakestCategory: { type: 'string', description: 'Lowest-scoring performance metric label.' },
+    strongestCategory: { type: 'string', description: 'Highest-scoring performance metric label.' },
+    recommendations: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '3 to 5 concrete, actionable coaching recommendations tailored to the detected game/app.',
+    },
+  },
+  required: [
+    'summary',
+    'bestMoment',
+    'worstMoment',
+    'biggestMistake',
+    'bestDecision',
+    'mostImpressiveAction',
+    'weakestCategory',
+    'strongestCategory',
+    'recommendations',
+  ],
+};
 
-  const historyLines: string[] = [];
-  if (Array.isArray(body.history)) {
-    const recent = (body.history as EvalHistoryEntry[]).slice(-4);
-    for (const item of recent) {
-      if (item && typeof item.action === 'string' && typeof item.rating === 'string') {
-        const s = typeof item.evalScore === 'number' ? item.evalScore.toFixed(1) : '0.0';
-        historyLines.push(`- ${item.action.slice(0, 100)} [${item.rating}, eval ${s}]`);
-      }
-    }
-  }
-
-  const parts: string[] = [
-    'Evaluate the current action or move visible in this shared screen frame.',
-    `Previous advantage score: ${previousEval >= 0 ? '+' : ''}${previousEval.toFixed(1)}`,
-  ];
-
-  if (goal) {
-    parts.push(`Streamer's activity / goal: ${goal}`);
-  }
-  if (historyLines.length > 0) {
-    parts.push(`Recent rated moves:\n${historyLines.join('\n')}`);
-  }
-
-  return parts.join('\n\n');
+function clamp(n: number, min: number, max: number): number {
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> {
@@ -128,28 +200,57 @@ function extractJsonObject(raw: string): Record<string, unknown> {
   } catch {
     const match = trimmed.match(/```json\s*([\s\S]*?)\s*```/) || trimmed.match(/(\{[\s\S]*\})/);
     if (!match) {
-      throw new Error('Model returned an unreadable evaluation format.');
+      throw new Error('Model returned an unreadable JSON format.');
     }
     return JSON.parse(match[1]) as Record<string, unknown>;
   }
 }
 
+function resolveModel(input: unknown): string {
+  const candidate = typeof input === 'string' ? input.trim() : '';
+  return ALLOWED_MODELS.has(candidate) ? candidate : 'gemini-3.5-flash-lite';
+}
+
+function handleGeminiError(res: express.Response, err: unknown, contextLabel: string): void {
+  const errorObj = err as { status?: number; message?: string };
+  const status = typeof errorObj?.status === 'number' ? errorObj.status : 500;
+  const message = errorObj?.message || `Failed during ${contextLabel}.`;
+
+  console.error(`Gemini ${contextLabel} error:`, status, message);
+
+  if (status === 400 || status === 403 || message.toLowerCase().includes('api key')) {
+    res.status(status >= 400 && status < 600 ? status : 403).json({
+      error: 'Could not authenticate with Gemini. Check your GEMINI_API_KEY in Settings > Secrets.',
+    });
+    return;
+  }
+  if (status === 429) {
+    res.status(429).json({
+      error: 'Rate limit reached while analyzing your screen. Wait a moment and try again.',
+    });
+    return;
+  }
+  res.status(502).json({
+    error: `Unable to complete ${contextLabel} right now. Please try again.`,
+  });
+}
+
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '8mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
-  app.post('/api/evaluate', async (req, res) => {
+  app.post('/api/analyze-situation', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const rawBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
 
     if (!rawBase64) {
-      res.status(400).json({ error: 'No screen frame provided to evaluate.' });
+      res.status(400).json({ error: 'No screen frame provided to analyze.' });
       return;
     }
 
     if (!process.env.GEMINI_API_KEY) {
       res.status(503).json({
-        error: 'Gemini API key is missing. Add GEMINI_API_KEY in Settings > Secrets and try again.',
+        error: 'Gemini API key is missing. Add GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -157,12 +258,78 @@ async function startServer(): Promise<void> {
     const mimeCandidate = typeof body.mimeType === 'string' ? body.mimeType.trim() : 'image/jpeg';
     const mimeType = ALLOWED_MIME_TYPES.has(mimeCandidate) ? mimeCandidate : 'image/jpeg';
     const cleanBase64 = rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64;
-    const previousEval = typeof body.previousEval === 'number' ? clampScore(body.previousEval) : 0;
-    const prompt = buildTextPrompt(body);
+    const model = resolveModel(body.model);
+    const previousRating = clamp(
+      typeof body.previousRating === 'number' ? body.previousRating : 1000,
+      0,
+      3000,
+    );
+
+    const activeProfile = (body.activeProfile ?? {}) as {
+      id?: string;
+      name?: string;
+      genre?: string;
+      focusInstructions?: string;
+      metrics?: ProfileMetricInput[];
+    };
+
+    const metricList = Array.isArray(activeProfile.metrics)
+      ? activeProfile.metrics
+          .filter((m) => m && typeof m.key === 'string' && typeof m.label === 'string')
+          .map((m) => `- ${m.key}: ${m.label} (${String(m.description ?? '')})`)
+          .join('\n')
+      : '';
+
+    const availableProfiles = Array.isArray(body.availableProfiles)
+      ? (body.availableProfiles as ProfileSummaryInput[])
+          .filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string')
+          .map((p) => {
+            const hints = Array.isArray(p.detectionHints)
+              ? p.detectionHints.slice(0, 6).join(', ')
+              : '';
+            return `- ${p.id}: ${p.name} [${String(p.genre ?? '')}]${hints ? ` (hints: ${hints})` : ''}`;
+          })
+          .join('\n')
+      : '- auto: Universal Auto-Detect';
+
+    const recentEvents = Array.isArray(body.recentEvents)
+      ? (body.recentEvents as EventSummaryInput[])
+          .slice(-4)
+          .map((e) => {
+            const appLabel = typeof e.detectedApp === 'string' ? e.detectedApp : 'Unknown';
+            const sum = typeof e.situationSummary === 'string' ? e.situationSummary.slice(0, 110) : '';
+            const r = typeof e.rating === 'number' ? Math.round(e.rating) : previousRating;
+            return `- [${appLabel} · ${r}] ${sum}`;
+          })
+          .join('\n')
+      : '';
+
+    const contextNote = typeof body.contextNote === 'string' ? body.contextNote.trim().slice(0, 300) : '';
+
+    const promptParts: string[] = [
+      `Current generalized GameRate rating: ${Math.round(previousRating)}`,
+      `Active profile: ${activeProfile.name || 'Universal Auto-Detect'} (${activeProfile.id || 'auto'})`,
+    ];
+    if (activeProfile.focusInstructions) {
+      promptParts.push(`Profile focus instructions: ${activeProfile.focusInstructions}`);
+    }
+    if (metricList) {
+      promptParts.push(`Candidate metrics for this profile (select 3-5 relevant):\n${metricList}`);
+    }
+    promptParts.push(`Available profiles for auto-detection:\n${availableProfiles}`);
+    if (contextNote) {
+      promptParts.push(`User activity note: ${contextNote}`);
+    }
+    if (recentEvents) {
+      promptParts.push(`Recent observed timeline:\n${recentEvents}`);
+    }
+    promptParts.push(
+      'Analyze this screen frame now. Separate directly observable facts/OCR from your tactical interpretation. Flag uncertainty honestly if the scene is unclear or non-actionable.',
+    );
 
     try {
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model,
         input: [
           {
             type: 'image',
@@ -171,82 +338,216 @@ async function startServer(): Promise<void> {
           },
           {
             type: 'text',
-            text: prompt,
+            text: promptParts.join('\n\n'),
           },
         ],
-        system_instruction: SYSTEM_INSTRUCTION,
+        system_instruction: ANALYZE_SYSTEM_INSTRUCTION,
         store: false,
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: 'minimal',
         },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
-          schema: RESPONSE_SCHEMA,
+          schema: ANALYZE_SCHEMA,
         },
       });
 
       const rawText = interaction.output_text;
       if (!rawText) {
-        res.status(502).json({ error: 'Empty evaluation returned by AI. Please try again.' });
+        res.status(502).json({ error: 'Empty response returned by AI. Please try again.' });
         return;
       }
 
       const parsed = extractJsonObject(rawText);
-      const rawRating = typeof parsed.rating === 'string' ? parsed.rating.toLowerCase().trim() : '';
-      const rating: ValidRating = ALLOWED_RATINGS.has(rawRating)
-        ? (rawRating as ValidRating)
-        : 'inaccuracy';
-
-      const action =
-        typeof parsed.action === 'string' && parsed.action.trim().length > 0
-          ? parsed.action.trim()
-          : 'Screen action observed';
-
-      const evalScore = clampScore(
-        typeof parsed.evalScore === 'number' ? parsed.evalScore : Number(parsed.evalScore) || previousEval,
+      const isUncertain = Boolean(parsed.isUncertain);
+      const rawDelta = typeof parsed.performanceDelta === 'number' ? parsed.performanceDelta : 0;
+      const performanceDelta = isUncertain ? 0 : Math.round(clamp(rawDelta, -90, 65));
+      const rating = Math.round(clamp(previousRating + performanceDelta, 0, 3000));
+      const overallScore = Math.round(
+        clamp(typeof parsed.overallScore === 'number' ? parsed.overallScore : 50, 0, 100),
       );
-      const evalDelta = Math.round((evalScore - previousEval) * 10) / 10;
-      const explanation =
-        typeof parsed.explanation === 'string' && parsed.explanation.trim().length > 0
-          ? parsed.explanation.trim()
-          : 'Evaluation completed without commentary.';
-      const bestMove =
-        typeof parsed.bestMove === 'string' && parsed.bestMove.trim().length > 0
-          ? parsed.bestMove.trim()
-          : 'Tighter next move';
+      const confidence = Math.round(
+        clamp(typeof parsed.confidence === 'number' ? parsed.confidence : 50, 0, 100),
+      );
+      const rawTone = typeof parsed.feedbackTone === 'string' ? parsed.feedbackTone : 'neutral';
+      const feedbackTone: FeedbackTone = ALLOWED_TONES.has(rawTone)
+        ? (rawTone as FeedbackTone)
+        : 'neutral';
+      const rawMoveRating = typeof parsed.moveRating === 'string' ? parsed.moveRating.toLowerCase() : '';
+      const moveRating: MoveRating = isUncertain
+        ? 'neutral'
+        : ALLOWED_MOVE_RATINGS.has(rawMoveRating)
+          ? (rawMoveRating as MoveRating)
+          : performanceDelta >= 35
+            ? 'brilliant'
+            : performanceDelta >= 20
+              ? 'great'
+              : performanceDelta >= 5
+                ? 'best'
+                : performanceDelta <= -45
+                  ? 'blunder'
+                  : performanceDelta <= -22
+                    ? 'mistake'
+                    : performanceDelta < 0
+                      ? 'inaccuracy'
+                      : 'neutral';
+
+      const observedFacts = Array.isArray(parsed.observedFacts)
+        ? parsed.observedFacts
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .slice(0, 5)
+        : [];
+      const ocrHighlights = Array.isArray(parsed.ocrHighlights)
+        ? parsed.ocrHighlights
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .slice(0, 8)
+        : [];
+      const metrics = Array.isArray(parsed.metrics)
+        ? parsed.metrics
+            .filter(
+              (m): m is { key: string; label: string; score: number; note: string } =>
+                Boolean(m) &&
+                typeof (m as Record<string, unknown>).label === 'string' &&
+                typeof (m as Record<string, unknown>).score === 'number',
+            )
+            .slice(0, 6)
+            .map((m) => ({
+              key: typeof m.key === 'string' && m.key ? m.key : m.label.toLowerCase().replace(/\W+/g, '_'),
+              label: m.label,
+              score: Math.round(clamp(m.score, 0, 100)),
+              note: typeof m.note === 'string' ? m.note : '',
+            }))
+        : [];
 
       res.json({
-        action,
+        detectedApp:
+          typeof parsed.detectedApp === 'string' && parsed.detectedApp.trim()
+            ? parsed.detectedApp.trim()
+            : 'Unknown',
+        detectedGenre:
+          typeof parsed.detectedGenre === 'string' && parsed.detectedGenre.trim()
+            ? parsed.detectedGenre.trim()
+            : 'General',
+        suggestedProfileId:
+          typeof parsed.suggestedProfileId === 'string' && parsed.suggestedProfileId.trim()
+            ? parsed.suggestedProfileId.trim()
+            : 'auto',
+        confidence,
+        isUncertain,
+        uncertaintyReason:
+          typeof parsed.uncertaintyReason === 'string' ? parsed.uncertaintyReason.trim() : '',
+        situationSummary:
+          typeof parsed.situationSummary === 'string' && parsed.situationSummary.trim()
+            ? parsed.situationSummary.trim()
+            : 'Analyzing visible activity.',
+        observedFacts,
+        interpretation:
+          typeof parsed.interpretation === 'string' ? parsed.interpretation.trim() : '',
+        feedbackTitle:
+          typeof parsed.feedbackTitle === 'string' && parsed.feedbackTitle.trim()
+            ? parsed.feedbackTitle.trim()
+            : 'Situation read',
+        feedbackMessage:
+          typeof parsed.feedbackMessage === 'string' && parsed.feedbackMessage.trim()
+            ? parsed.feedbackMessage.trim()
+            : 'Continue monitoring to refine the coaching read.',
+        feedbackTone,
+        moveRating,
+        isMistake: Boolean(parsed.isMistake) && !isUncertain,
+        isBestDecision: Boolean(parsed.isBestDecision) && !isUncertain,
+        performanceDelta,
         rating,
-        evalScore,
-        evalDelta,
-        explanation,
-        bestMove,
+        overallScore,
+        metrics,
+        ocrHighlights,
+        improvementTip:
+          typeof parsed.improvementTip === 'string' ? parsed.improvementTip.trim() : '',
       });
     } catch (err: unknown) {
-      const errorObj = err as { status?: number; message?: string };
-      const status = typeof errorObj?.status === 'number' ? errorObj.status : 500;
-      const message = errorObj?.message || 'Failed to evaluate screen frame.';
+      handleGeminiError(res, err, 'situation analysis');
+    }
+  });
 
-      console.error('Gemini screen evaluate error:', status, message);
+  app.post('/api/session-report', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const events = Array.isArray(body.events) ? (body.events as EventSummaryInput[]) : [];
 
-      if (status === 400 || status === 403 || message.toLowerCase().includes('api key')) {
-        res.status(status >= 400 && status < 600 ? status : 403).json({
-          error: 'Could not authenticate with Gemini. Check your GEMINI_API_KEY in Settings > Secrets.',
-        });
-        return;
-      }
-      if (status === 429) {
-        res.status(429).json({
-          error: 'Rate limit reached while analyzing your screen. Wait a moment and try again.',
-        });
-        return;
-      }
+    if (events.length === 0) {
+      res.status(400).json({ error: 'Cannot generate a report without analyzed moments.' });
+      return;
+    }
 
-      res.status(502).json({
-        error: 'Unable to analyze this screen frame right now. Please try again.',
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'Gemini API key is missing. Add GEMINI_API_KEY in Settings > Secrets.',
       });
+      return;
+    }
+
+    const model = resolveModel(body.model);
+    const profileName = typeof body.profileName === 'string' ? body.profileName : 'Universal Auto-Detect';
+    const startingRating = typeof body.startingRating === 'number' ? Math.round(body.startingRating) : 1000;
+    const endingRating = typeof body.endingRating === 'number' ? Math.round(body.endingRating) : startingRating;
+
+    const timeline = events.slice(-40).map((ev, i) => {
+      const mList = Array.isArray(ev.metrics)
+        ? (ev.metrics as Array<{ label?: string; score?: number }>)
+            .map((m) => `${m.label}:${m.score}`)
+            .join(', ')
+        : '';
+      return `#${i + 1} [${String(ev.detectedApp ?? 'App')} | Rating ${Math.round(Number(ev.rating ?? endingRating))} (${Number(ev.performanceDelta ?? 0) >= 0 ? '+' : ''}${Math.round(Number(ev.performanceDelta ?? 0))}) | Score ${Math.round(Number(ev.overallScore ?? 50))}] ${String(ev.feedbackTitle ?? '')}: ${String(ev.feedbackMessage ?? '')}${ev.isMistake ? ' [MISTAKE]' : ''}${ev.isBestDecision ? ' [BEST]' : ''}${mList ? ` {${mList}}` : ''}`;
+    });
+
+    const prompt = [
+      `Profile: ${profileName}`,
+      `Rating change: ${startingRating} -> ${endingRating}`,
+      `Total analyzed moments: ${events.length}`,
+      `Chronological log:\n${timeline.join('\n')}`,
+      'Generate a sharp, honest, actionable post-session report strictly based on the log above.',
+    ].join('\n\n');
+
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        input: prompt,
+        system_instruction: REPORT_SYSTEM_INSTRUCTION,
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: REPORT_SCHEMA,
+        },
+      });
+
+      const rawText = interaction.output_text;
+      if (!rawText) {
+        res.status(502).json({ error: 'Empty session report returned by AI.' });
+        return;
+      }
+
+      const parsed = extractJsonObject(rawText);
+      const recommendations = Array.isArray(parsed.recommendations)
+        ? parsed.recommendations.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
+        : [];
+
+      res.json({
+        summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : 'Session complete.',
+        bestMoment: typeof parsed.bestMoment === 'string' ? parsed.bestMoment.trim() : 'Not recorded.',
+        worstMoment: typeof parsed.worstMoment === 'string' ? parsed.worstMoment.trim() : 'Not recorded.',
+        biggestMistake: typeof parsed.biggestMistake === 'string' ? parsed.biggestMistake.trim() : 'None detected.',
+        bestDecision: typeof parsed.bestDecision === 'string' ? parsed.bestDecision.trim() : 'Not recorded.',
+        mostImpressiveAction:
+          typeof parsed.mostImpressiveAction === 'string' ? parsed.mostImpressiveAction.trim() : 'Not recorded.',
+        weakestCategory: typeof parsed.weakestCategory === 'string' ? parsed.weakestCategory.trim() : 'Not enough data',
+        strongestCategory: typeof parsed.strongestCategory === 'string' ? parsed.strongestCategory.trim() : 'Not enough data',
+        recommendations,
+      });
+    } catch (err: unknown) {
+      handleGeminiError(res, err, 'session report generation');
     }
   });
 
@@ -259,14 +560,67 @@ async function startServer(): Promise<void> {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
+
+    // Vite 8 injects /@vite/client even when hmr/ws are false in middlewareMode,
+    // which attempts a failing WebSocket connection to port 24678 behind HTTPS proxies.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  }
+  style.textContent = content;
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const idx = url.indexOf('?');
+  const base = idx === -1 ? url : url.slice(0, idx);
+  const query = idx === -1 ? '' : url.slice(idx + 1);
+  return base + '?' + queryToInject + (query ? '&' + query : '');
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+    decline() {},
+  };
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     app.use(vite.middlewares);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Tempo server listening on http://localhost:${PORT}`);
+    console.log(`GameRate server listening on http://localhost:${PORT}`);
   });
 }
 

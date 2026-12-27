@@ -23,12 +23,12 @@ export function OfflineIndicator() {
 
   return (
     <div
-      className="fixed bottom-4 left-4 z-50 inline-flex items-center gap-2 rounded-xl bg-amber-500/95 px-3.5 py-2 text-xs font-semibold text-slate-950 shadow-lg"
+      className="fixed bottom-4 left-4 z-50 inline-flex items-center gap-2 rounded-lg bg-[#2a2520] border border-[#e5a23a]/35 px-3.5 py-2 text-xs font-medium text-[#f2ede4] shadow-lg"
       role="status"
       aria-live="polite"
     >
-      <WifiOff className="w-3.5 h-3.5 shrink-0" />
-      <span>Offline — cached app shell active</span>
+      <WifiOff className="w-3.5 h-3.5 shrink-0 text-[#e5a23a]" />
+      <span>You’re offline — past sessions are still here</span>
     </div>
   );
 }

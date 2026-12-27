@@ -32,3 +32,15 @@ Share your screen and get real-time chess-style move ratings (`!!`, `!`, `★`, 
    ```
 
 The server listens on `http://localhost:3000` (or `PORT`). Node.js `>= 22` is recommended for running `server.ts` directly.
+
+## Build Windows (`.exe`) & Android (`.apk`)
+
+This repository includes isolated native wrappers and a cloud workflow so you do not need Android Studio or Windows installed locally:
+
+- **Windows (`.exe`)** — `desktop/` (Electron + `electron-builder`, builds both installer and portable `.exe` with native desktop screen-capture support).
+- **Android (`.apk`)** — `android-app/` (Capacitor Android project, builds `app-debug.apk`).
+
+To generate both downloadable files:
+1. Push this repository to GitHub.
+2. Open the **Actions** tab → select **Build Windows EXE & Android APK** → click **Run workflow** (optionally pass your custom published HTTPS URL in `app_url`).
+3. When both jobs finish, download `Tempo-Windows-EXE` (`.exe`) and `Tempo-Android-APK` (`.apk`) from the workflow **Artifacts** section.
