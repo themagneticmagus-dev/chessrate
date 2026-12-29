@@ -147,7 +147,7 @@ export function SettingsView({
               {
                 id: 'gemini-helium',
                 label: 'Thorough',
-                desc: 'Better at reading tiny UI text and subtle plays while staying snappy.',
+                desc: 'Deeper reads on tiny text. Switches to Quick automatically if the daily limit is reached.',
               },
             ] as Array<{ id: ModelChoice; label: string; desc: string }>
           ).map((m) => {

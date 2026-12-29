@@ -95,6 +95,43 @@ function cloneStylesToWindow(targetWin: Window): void {
   targetWin.document.body.style.overflow = 'hidden';
 }
 
+async function readJsonSafe<T>(res: Response): Promise<{ ok: boolean; data: T | null; error?: string }> {
+  const raw = await res.text();
+  try {
+    const parsed = JSON.parse(raw) as T & { error?: string };
+    return { ok: res.ok, data: parsed, error: parsed?.error };
+  } catch {
+    return {
+      ok: false,
+      data: null,
+      error: res.status === 413
+        ? 'That image was too large to send. Try a smaller screenshot or crop the area.'
+        : `Server returned an unexpected response (${res.status}). Please try again.`,
+    };
+  }
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not read that image file. Try PNG or JPG.'));
+    img.src = src;
+  });
+}
+
+function readFileAsDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not load that image.'));
+    };
+    reader.onerror = () => reject(new Error('Could not read that image file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export default function App() {
   const [view, setView] = useState<AppView>('monitor');
   const [settings, setSettings] = useState<AnalyzerSettings>(() => loadSettings());
@@ -122,6 +159,7 @@ export default function App() {
   // Async state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isGeneratingReport, setIsGeneratingReport] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pipContainer, setPipContainer] = useState<HTMLElement | null>(null);
 
@@ -131,6 +169,8 @@ export default function App() {
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightRef = useRef(false);
+  const activeRequestRef = useRef<AbortController | null>(null);
+  const requestIdRef = useRef(0);
   const pipWindowRef = useRef<Window | null>(null);
   const isSharingRef = useRef(false);
   const isPausedRef = useRef(false);
@@ -219,12 +259,14 @@ export default function App() {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      activeRequestRef.current?.abort();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
       if (captureVideoRef.current) {
         captureVideoRef.current.pause();
         captureVideoRef.current.srcObject = null;
+        captureVideoRef.current.remove();
         captureVideoRef.current = null;
       }
       if (pipWindowRef.current && !pipWindowRef.current.closed) {
@@ -282,8 +324,17 @@ export default function App() {
       imageBase64: string,
       mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
       label: string,
+      interrupt = false,
     ): Promise<boolean> => {
-      if (inFlightRef.current) return false;
+      if (inFlightRef.current && !interrupt) return false;
+      if (interrupt && activeRequestRef.current) {
+        activeRequestRef.current.abort();
+        activeRequestRef.current = null;
+      }
+
+      const controller = new AbortController();
+      const myRequestId = ++requestIdRef.current;
+      activeRequestRef.current = controller;
       inFlightRef.current = true;
       setIsAnalyzing(true);
       setOverlayVisible(true);
@@ -303,6 +354,7 @@ export default function App() {
         const res = await fetch('/api/analyze-situation', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             imageBase64,
             mimeType,
@@ -330,11 +382,13 @@ export default function App() {
           }),
         });
 
-        const data = (await res.json()) as Partial<SituationAnalysis> & { error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not rate this frame.');
+        const parsed = await readJsonSafe<Partial<SituationAnalysis>>(res);
+        if (myRequestId !== requestIdRef.current) return false;
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || 'Could not rate this frame.');
         }
 
+        const data = parsed.data;
         const nextRating = typeof data.rating === 'number' ? data.rating : prevRating;
         const delta =
           typeof data.performanceDelta === 'number' ? data.performanceDelta : nextRating - prevRating;
@@ -395,29 +449,104 @@ export default function App() {
         }
         return true;
       } catch (err: unknown) {
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to rate screen frame.');
+        if (err instanceof Error && err.name === 'AbortError') {
+          return false;
+        }
+        if (myRequestId === requestIdRef.current) {
+          setErrorMessage(err instanceof Error ? err.message : 'Unable to rate screen frame.');
+        }
         return false;
       } finally {
-        setIsAnalyzing(false);
-        inFlightRef.current = false;
+        if (myRequestId === requestIdRef.current) {
+          setIsAnalyzing(false);
+          inFlightRef.current = false;
+          activeRequestRef.current = null;
+        }
       }
     },
     [],
   );
 
+  const encodeStaticImage = useCallback(
+    async (dataUrl: string, applyCrop: boolean): Promise<{ dataUrl: string; mimeType: 'image/jpeg' }> => {
+      const img = await loadImageElement(dataUrl);
+      const natW = Math.max(1, img.naturalWidth || img.width);
+      const natH = Math.max(1, img.naturalHeight || img.height);
+      const r = applyCrop && cropRegionRef.current ? cropRegionRef.current : { x: 0, y: 0, w: 1, h: 1 };
+      const cropW = Math.max(1, natW * r.w);
+      const cropH = Math.max(1, natH * r.h);
+      const maxWidth = Math.max(640, Math.min(1280, settingsRef.current.maxCaptureWidth || 960));
+      const scale = Math.min(1, maxWidth / cropW);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(cropW * scale));
+      canvas.height = Math.max(1, Math.round(cropH * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Could not prepare that image for rating.');
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(
+        img,
+        r.x * natW,
+        r.y * natH,
+        cropW,
+        cropH,
+        0,
+        0,
+        canvas.width,
+        canvas.height,
+      );
+      return {
+        dataUrl: canvas.toDataURL('image/jpeg', 0.8),
+        mimeType: 'image/jpeg',
+      };
+    },
+    [],
+  );
+
+  const processIncomingImageFile = useCallback(
+    async (file: File | Blob, label: string) => {
+      setErrorMessage(null);
+      stopScreenShare();
+      setCropRegion(null);
+      cropRegionRef.current = null;
+      try {
+        const rawDataUrl = await readFileAsDataUrl(file);
+        const compressed = await encodeStaticImage(rawDataUrl, false);
+        staticImageUrlRef.current = compressed.dataUrl;
+        sourceLabelRef.current = label;
+        setStaticImageUrl(compressed.dataUrl);
+        setSourceLabel(label);
+        setView('monitor');
+        void analyzeImage(compressed.dataUrl, compressed.mimeType, label, true);
+      } catch (err: unknown) {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Could not open that image. Try a PNG or JPG screenshot.',
+        );
+      }
+    },
+    [analyzeImage, encodeStaticImage, stopScreenShare],
+  );
+
   const captureAndAnalyze = useCallback(
     async (force = false): Promise<'ok' | 'error' | 'skip'> => {
-      if (inFlightRef.current) return 'skip';
+      if (inFlightRef.current && !force) return 'skip';
       if (isPausedRef.current && !force) return 'skip';
 
       const liveStatic = staticImageUrlRef.current;
       if (!isSharingRef.current && liveStatic) {
-        const match = liveStatic.match(/^data:(image\/(?:jpeg|png|webp));base64,/);
-        const rawMime = match?.[1];
-        const safeMime: 'image/jpeg' | 'image/png' | 'image/webp' =
-          rawMime === 'image/png' || rawMime === 'image/webp' ? rawMime : 'image/jpeg';
-        const ok = await analyzeImage(liveStatic, safeMime, sourceLabelRef.current || 'Uploaded screenshot');
-        return ok ? 'ok' : 'error';
+        try {
+          const encoded = await encodeStaticImage(liveStatic, true);
+          const ok = await analyzeImage(
+            encoded.dataUrl,
+            encoded.mimeType,
+            sourceLabelRef.current || 'Uploaded screenshot',
+            force,
+          );
+          return ok ? 'ok' : 'error';
+        } catch (err: unknown) {
+          setErrorMessage(err instanceof Error ? err.message : 'Could not prepare screenshot.');
+          return 'error';
+        }
       }
 
       const video = captureVideoRef.current ?? videoRef.current;
@@ -434,7 +563,8 @@ export default function App() {
       const crop = cropRegionRef.current;
       const cropW = video.videoWidth * (crop?.w ?? 1);
       const cropH = video.videoHeight * (crop?.h ?? 1);
-      const scale = Math.min(1, settingsRef.current.maxCaptureWidth / Math.max(1, cropW));
+      const maxWidth = Math.max(640, settingsRef.current.maxCaptureWidth || 960);
+      const scale = Math.min(1, maxWidth / Math.max(1, cropW));
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.round(cropW * scale));
       canvas.height = Math.max(1, Math.round(cropH * scale));
@@ -442,11 +572,11 @@ export default function App() {
       if (!ctx) return 'skip';
 
       drawCroppedFrame(video, video.videoWidth, video.videoHeight, canvas.width, canvas.height, ctx);
-      const dataUrl = canvas.toDataURL('image/jpeg', settingsRef.current.jpegQuality);
-      const ok = await analyzeImage(dataUrl, 'image/jpeg', sourceLabelRef.current || 'Shared screen');
+      const dataUrl = canvas.toDataURL('image/jpeg', settingsRef.current.jpegQuality || 0.72);
+      const ok = await analyzeImage(dataUrl, 'image/jpeg', sourceLabelRef.current || 'Shared screen', force);
       return ok ? 'ok' : 'error';
     },
-    [analyzeImage, drawCroppedFrame],
+    [analyzeImage, drawCroppedFrame, encodeStaticImage],
   );
 
   // Continuous live rating loop — no motion checks, no baseline deadlock, no tab-hidden pauses
@@ -503,35 +633,34 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [captureAndAnalyze, hasSource, view]);
 
-  // Clipboard image paste (Ctrl+V / Cmd+V)
+  // Clipboard image paste (Ctrl+V / Cmd+V) — checks both files and items
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      const files = e.clipboardData?.files;
+      if (files && files.length > 0) {
+        for (const file of Array.from(files)) {
+          if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) {
+            e.preventDefault();
+            void processIncomingImageFile(file, file.name || 'Pasted screenshot');
+            return;
+          }
+        }
+      }
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of Array.from(items)) {
         if (item.type.startsWith('image/')) {
           const file = item.getAsFile();
           if (!file) continue;
-          stopScreenShare();
-          setCropRegion(null);
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (typeof reader.result === 'string') {
-              setStaticImageUrl(reader.result);
-              setSourceLabel('Pasted screenshot');
-              const mime =
-                file.type === 'image/png' || file.type === 'image/webp' ? file.type : 'image/jpeg';
-              void analyzeImage(reader.result, mime, 'Pasted screenshot');
-            }
-          };
-          reader.readAsDataURL(file);
+          e.preventDefault();
+          void processIncomingImageFile(file, 'Pasted screenshot');
           return;
         }
       }
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [analyzeImage, stopScreenShare]);
+  }, [processIncomingImageFile]);
 
   const handleStartOrSwitchShare = async () => {
     setErrorMessage(null);
@@ -556,17 +685,27 @@ export default function App() {
       const [track] = stream.getVideoTracks();
       if (track) {
         setSourceLabel(track.label || 'Shared screen');
+        sourceLabelRef.current = track.label || 'Shared screen';
         track.addEventListener('ended', () => {
           stopScreenShare();
         });
       }
 
-      // Attach stream to persistent offscreen capture video so rating works across all views & background tabs
+      // Attach stream to persistent offscreen capture video mounted in DOM so browsers keep decoding across views & background tabs
       if (!captureVideoRef.current) {
         const hiddenVideo = document.createElement('video');
         hiddenVideo.muted = true;
         hiddenVideo.playsInline = true;
         hiddenVideo.autoplay = true;
+        hiddenVideo.setAttribute('aria-hidden', 'true');
+        hiddenVideo.style.position = 'fixed';
+        hiddenVideo.style.width = '2px';
+        hiddenVideo.style.height = '2px';
+        hiddenVideo.style.opacity = '0';
+        hiddenVideo.style.pointerEvents = 'none';
+        hiddenVideo.style.left = '-9999px';
+        hiddenVideo.style.top = '0';
+        document.body.appendChild(hiddenVideo);
         captureVideoRef.current = hiddenVideo;
       }
       captureVideoRef.current.srcObject = stream;
@@ -594,22 +733,31 @@ export default function App() {
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    stopScreenShare();
-    setCropRegion(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setStaticImageUrl(reader.result);
-        setSourceLabel(file.name);
-        setView('monitor');
-        const mime =
-          file.type === 'image/png' || file.type === 'image/webp' ? file.type : 'image/jpeg';
-        void analyzeImage(reader.result, mime, file.name);
-      }
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+    void processIncomingImageFile(file, file.name || 'Uploaded screenshot');
+  };
+
+  const handleStageDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (!isDraggingFile) setIsDraggingFile(true);
+  };
+
+  const handleStageDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setIsDraggingFile(false);
+  };
+
+  const handleStageDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) {
+      setErrorMessage('Please drop an image screenshot (PNG, JPG, WebP, etc.).');
+      return;
+    }
+    void processIncomingImageFile(file, file.name || 'Dropped screenshot');
   };
 
   const requestSessionReport = async (session: SessionRecord): Promise<PostSessionReport | null> => {
@@ -638,8 +786,9 @@ export default function App() {
           })),
         }),
       });
-      const data = (await res.json()) as Partial<PostSessionReport> & { error?: string };
-      if (!res.ok) throw new Error(data.error || 'Could not generate session report.');
+      const parsed = await readJsonSafe<Partial<PostSessionReport>>(res);
+      if (!parsed.ok || !parsed.data) throw new Error(parsed.error || 'Could not generate session report.');
+      const data = parsed.data;
       const tier = resolveTier(session.endingRating, settings.tierThresholds);
       return {
         overallRating: session.endingRating,
@@ -888,7 +1037,12 @@ export default function App() {
               <div className="lg:col-span-8 space-y-4 min-w-0">
                 <div
                   ref={stageRef}
-                  className="relative w-full aspect-video rounded-xl overflow-hidden bg-[#0e0d0c] border border-[#f2ede4]/12 shadow-2xl"
+                  onDragOver={handleStageDragOver}
+                  onDragLeave={handleStageDragLeave}
+                  onDrop={handleStageDrop}
+                  className={`relative w-full aspect-video rounded-xl overflow-hidden bg-[#0e0d0c] border shadow-2xl transition-colors ${
+                    isDraggingFile ? 'border-[#e5a23a] ring-2 ring-[#e5a23a]/35' : 'border-[#f2ede4]/12'
+                  }`}
                 >
                   {isSharing ? (
                     <video
@@ -1332,7 +1486,7 @@ export default function App() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/jpeg,image/png,image/webp"
+          accept="image/*"
           onChange={handleFileUpload}
           className="hidden"
         />

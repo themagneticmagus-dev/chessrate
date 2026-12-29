@@ -54,9 +54,39 @@ export function loadSettings(): AnalyzerSettings {
     const raw = window.localStorage.getItem(KEYS.settings);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AnalyzerSettings>;
+    const validModel =
+      parsed.model === 'gemini-helium' || parsed.model === 'gemini-3.5-flash-lite'
+        ? parsed.model
+        : DEFAULT_SETTINGS.model;
+    const validWidth =
+      parsed.maxCaptureWidth === 960 ||
+      parsed.maxCaptureWidth === 1280 ||
+      parsed.maxCaptureWidth === 1600
+        ? parsed.maxCaptureWidth
+        : DEFAULT_SETTINGS.maxCaptureWidth;
+    const rawQuality = typeof parsed.jpegQuality === 'number' ? parsed.jpegQuality : DEFAULT_SETTINGS.jpegQuality;
+    const validQuality = Number.isFinite(rawQuality)
+      ? Math.max(0.4, Math.min(0.95, rawQuality))
+      : DEFAULT_SETTINGS.jpegQuality;
+    const rawCooldown =
+      typeof parsed.cooldownSeconds === 'number' ? parsed.cooldownSeconds : DEFAULT_SETTINGS.cooldownSeconds;
+    const validCooldown = Number.isFinite(rawCooldown)
+      ? Math.max(0, Math.min(30, rawCooldown))
+      : DEFAULT_SETTINGS.cooldownSeconds;
+    const rawStart =
+      typeof parsed.startingRating === 'number' ? parsed.startingRating : DEFAULT_SETTINGS.startingRating;
+    const validStart = Number.isFinite(rawStart)
+      ? Math.max(0, Math.min(3000, rawStart))
+      : DEFAULT_SETTINGS.startingRating;
+
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      model: validModel,
+      maxCaptureWidth: validWidth,
+      jpegQuality: validQuality,
+      cooldownSeconds: validCooldown,
+      startingRating: validStart,
       tierThresholds:
         Array.isArray(parsed.tierThresholds) && parsed.tierThresholds.length === 8
           ? parsed.tierThresholds

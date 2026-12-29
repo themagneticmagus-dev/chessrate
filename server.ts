@@ -211,22 +211,115 @@ function resolveModel(input: unknown): string {
   return ALLOWED_MODELS.has(candidate) ? candidate : 'gemini-3.5-flash-lite';
 }
 
+function parseImageInput(
+  rawBase64: string,
+  fallbackMime: string,
+): { mimeType: string; data: string } {
+  const trimmed = rawBase64.trim();
+  const dataUrlMatch = trimmed.match(/^data:([^;]+);base64,([\s\S]+)$/i);
+  if (dataUrlMatch) {
+    const detected = dataUrlMatch[1].trim().toLowerCase();
+    const mimeType = ALLOWED_MIME_TYPES.has(detected)
+      ? detected
+      : ALLOWED_MIME_TYPES.has(fallbackMime)
+        ? fallbackMime
+        : 'image/jpeg';
+    return { mimeType, data: dataUrlMatch[2].replace(/\s+/g, '') };
+  }
+  const mimeType = ALLOWED_MIME_TYPES.has(fallbackMime) ? fallbackMime : 'image/jpeg';
+  return { mimeType, data: trimmed.replace(/\s+/g, '') };
+}
+
+function extractInteractionText(interaction: {
+  output_text?: string;
+  steps?: Array<{
+    type?: string;
+    content?: Array<{ type?: string; text?: string }>;
+  }>;
+}): string {
+  if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
+    return interaction.output_text;
+  }
+  if (Array.isArray(interaction.steps)) {
+    const parts: string[] = [];
+    for (const step of interaction.steps) {
+      if (step?.type === 'model_output' && Array.isArray(step.content)) {
+        for (const block of step.content) {
+          if (block?.type === 'text' && typeof block.text === 'string') {
+            parts.push(block.text);
+          }
+        }
+      }
+    }
+    if (parts.length > 0) return parts.join('');
+  }
+  return '';
+}
+
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const errorObj = err as { status?: number; statusCode?: number; code?: number; message?: string };
+  const status = errorObj?.status ?? errorObj?.statusCode ?? errorObj?.code;
+  const message = (errorObj?.message || '').toLowerCase();
+  return (
+    status === 429 ||
+    message.includes('429') ||
+    message.includes('rate limit') ||
+    message.includes('resource_exhausted') ||
+    message.includes('quota')
+  );
+}
+
+let heliumCooldownUntil = 0;
+const HELIUM_COOLDOWN_MS = 10 * 60 * 1000;
+
+async function createInteractionWithFallback(
+  params: Record<string, unknown> & { model: string },
+): Promise<Awaited<ReturnType<typeof ai.interactions.create>>> {
+  if (params.model === 'gemini-helium' && Date.now() < heliumCooldownUntil) {
+    return await ai.interactions.create({
+      ...params,
+      model: 'gemini-3.5-flash-lite',
+    } as unknown as Parameters<typeof ai.interactions.create>[0]);
+  }
+  try {
+    return await ai.interactions.create(
+      params as unknown as Parameters<typeof ai.interactions.create>[0],
+    );
+  } catch (err) {
+    if (params.model === 'gemini-helium' && isQuotaOrRateLimitError(err)) {
+      heliumCooldownUntil = Date.now() + HELIUM_COOLDOWN_MS;
+      console.warn('gemini-helium hit rate limit; switching to gemini-3.5-flash-lite for 10 minutes.');
+      return await ai.interactions.create({
+        ...params,
+        model: 'gemini-3.5-flash-lite',
+      } as unknown as Parameters<typeof ai.interactions.create>[0]);
+    }
+    throw err;
+  }
+}
+
 function handleGeminiError(res: express.Response, err: unknown, contextLabel: string): void {
-  const errorObj = err as { status?: number; message?: string };
-  const status = typeof errorObj?.status === 'number' ? errorObj.status : 500;
+  const errorObj = err as { status?: number; statusCode?: number; message?: string };
+  const rawStatus =
+    typeof errorObj?.status === 'number'
+      ? errorObj.status
+      : typeof errorObj?.statusCode === 'number'
+        ? errorObj.statusCode
+        : 500;
   const message = errorObj?.message || `Failed during ${contextLabel}.`;
+  const lower = message.toLowerCase();
 
-  console.error(`Gemini ${contextLabel} error:`, status, message);
+  console.error(`Gemini ${contextLabel} error:`, rawStatus, message);
 
-  if (status === 400 || status === 403 || message.toLowerCase().includes('api key')) {
-    res.status(status >= 400 && status < 600 ? status : 403).json({
-      error: 'Could not authenticate with Gemini. Check your GEMINI_API_KEY in Settings > Secrets.',
+  if (isQuotaOrRateLimitError(err)) {
+    res.status(429).json({
+      error: 'Rate limit reached while rating your screen. Wait a moment and try again.',
     });
     return;
   }
-  if (status === 429) {
-    res.status(429).json({
-      error: 'Rate limit reached while analyzing your screen. Wait a moment and try again.',
+  if (rawStatus === 400 || rawStatus === 403 || lower.includes('api key')) {
+    res.status(rawStatus >= 400 && rawStatus < 600 ? rawStatus : 403).json({
+      error: 'Could not authenticate with Gemini. Check your GEMINI_API_KEY in Settings > Secrets.',
     });
     return;
   }
@@ -237,7 +330,7 @@ function handleGeminiError(res: express.Response, err: unknown, contextLabel: st
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.post('/api/analyze-situation', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -255,9 +348,12 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const mimeCandidate = typeof body.mimeType === 'string' ? body.mimeType.trim() : 'image/jpeg';
-    const mimeType = ALLOWED_MIME_TYPES.has(mimeCandidate) ? mimeCandidate : 'image/jpeg';
-    const cleanBase64 = (rawBase64.includes(',') ? rawBase64.split(',')[1] : rawBase64).replace(/\s+/g, '');
+    const mimeCandidate = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : 'image/jpeg';
+    const { mimeType, data: cleanBase64 } = parseImageInput(rawBase64, mimeCandidate);
+    if (!cleanBase64) {
+      res.status(400).json({ error: 'The provided screen frame was empty.' });
+      return;
+    }
     const model = resolveModel(body.model);
     const previousRating = clamp(
       typeof body.previousRating === 'number' ? body.previousRating : 1000,
@@ -328,7 +424,7 @@ async function startServer(): Promise<void> {
     );
 
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithFallback({
         model,
         input: [
           {
@@ -353,7 +449,9 @@ async function startServer(): Promise<void> {
         },
       });
 
-      const rawText = interaction.output_text;
+      const rawText = extractInteractionText(
+        interaction as Parameters<typeof extractInteractionText>[0],
+      );
       if (!rawText) {
         res.status(502).json({ error: 'Empty response returned by AI. Please try again.' });
         return;
@@ -506,7 +604,7 @@ async function startServer(): Promise<void> {
     ].join('\n\n');
 
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithFallback({
         model,
         input: prompt,
         system_instruction: REPORT_SYSTEM_INSTRUCTION,
@@ -521,7 +619,9 @@ async function startServer(): Promise<void> {
         },
       });
 
-      const rawText = interaction.output_text;
+      const rawText = extractInteractionText(
+        interaction as Parameters<typeof extractInteractionText>[0],
+      );
       if (!rawText) {
         res.status(502).json({ error: 'Empty session report returned by AI.' });
         return;
